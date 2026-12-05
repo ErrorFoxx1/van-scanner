@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Van Scanner – 2012 Transit Connect</title>
+<style>
+  :root{--bg:#0f1214;--card:#1a1f23;--line:#2a3138;--fg:#e8edf1;--mut:#93a0ab;--ok:#3ecf8e;--warn:#f5b84b;--bad:#ff5d5d;--acc:#4da3ff}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:12px 12px 80px}
+  h1{font-size:20px;margin:4px 0 2px}
+  .sub{color:var(--mut);font-size:13px;margin-bottom:12px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+  .card h2{font-size:16px;margin:0 0 10px}
+  button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:12px 14px;background:var(--acc);color:#04111f;width:100%;margin-top:8px}
+  button.sec{background:#2b333a;color:var(--fg)}
+  button.danger{background:var(--bad);color:#1a0000}
+  button:disabled{opacity:.4}
+  .row{display:flex;gap:8px}.row>*{flex:1}
+  .status{display:flex;align-items:center;gap:8px;font-size:14px}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--bad)}
+  .dot.on{background:var(--ok)}
+  .volt{font-size:44px;font-weight:700;letter-spacing:-1px}
+  .volt small{font-size:16px;color:var(--mut);font-weight:500}
+  .hint{color:var(--mut);font-size:13px}
+  .mod{border-top:1px solid var(--line);padding:10px 0}
+  .mod:first-child{border-top:0}
+  .modh{display:flex;justify-content:space-between;align-items:center;gap:8px}
+  .tag{font-size:12px;padding:2px 8px;border-radius:999px;background:#2b333a;color:var(--mut);white-space:nowrap}
+  .tag.ok{background:#123b2a;color:var(--ok)}.tag.bad{background:#401818;color:var(--bad)}.tag.warn{background:#3d2f12;color:var(--warn)}
+  .dtc{margin:8px 0 0 0;padding:8px 10px;background:#11161a;border-radius:8px;font-size:14px}
+  .dtc b{font-family:ui-monospace,Menlo,monospace;font-size:15px}
+  .dtc a{color:var(--acc)}
+  .clr{width:auto;padding:6px 10px;margin-top:6px;font-size:13px}
+  pre{white-space:pre-wrap;word-break:break-all;font:12px/1.35 ui-monospace,Menlo,monospace;color:#b8c4ce;max-height:260px;overflow:auto;margin:0;background:#0b0e10;padding:8px;border-radius:8px}
+  .warnbox{background:#3d2f12;color:#ffd894;border-radius:10px;padding:10px;font-size:14px;margin-bottom:12px}
+</style>
+</head>
+<body>
+<h1>Van Scanner</h1>
+<div class="sub">2012 Ford Transit Connect XLT · LELink BLE</div>
+
+<div id="nobt" class="warnbox" hidden>
+  Bluetooth isn't available here. Open this page directly in <b>Chrome on Android</b> (not inside another app), and make sure Bluetooth and Location are on.
+</div>
+
+<div class="card">
+  <h2>1 · Connect</h2>
+  <div class="status"><span id="dot" class="dot"></span><span id="stat">Not connected</span></div>
+  <button id="btnConn">Connect to LELink</button>
+  <div class="hint" style="margin-top:8px">Plug the LELink in, turn the key to ON (engine can be off), then tap Connect and pick the adapter from the list.</div>
+</div>
+
+<div class="card">
+  <h2>2 · Battery voltage</h2>
+  <div class="volt"><span id="volt">--.-</span><small> V</small></div>
+  <div class="hint" id="voltNote">Connect first.</div>
+  <div class="row">
+    <button id="btnVolt" class="sec" disabled>Start live</button>
+    <button id="btnCrank" class="sec" disabled>Crank test</button>
+  </div>
+  <div class="hint" style="margin-top:8px">Crank test: tap it, then start the engine within 10 s. It records the lowest voltage while cranking.</div>
+</div>
+
+<div class="card">
+  <h2>3 · Scan all modules</h2>
+  <button id="btnScan" disabled>Scan for codes</button>
+  <div class="hint" style="margin-top:8px">Takes about 30–60 s. Key ON. Each module is asked for its stored codes.</div>
+  <div id="results" style="margin-top:10px"></div>
+</div>
+
+<div class="card">
+  <h2>Log</h2>
+  <div class="hint">If something doesn't work, tap Copy log and paste it to Claude.</div>
+  <div class="row"><button id="btnCopy" class="sec">Copy log</button><button id="btnClearLog" class="sec">Clear log</button></div>
+  <pre id="log" style="margin-top:8px"></pre>
+</div>
+
+<script>
+// ---------- known modules on 2010–2013 Transit Connect (HS-CAN, 11-bit) ----------
+// req -> resp = req + 8. Extra IDs are probed so we discover anything else that answers.
+const MODULES = [
+  {id:0x7E0, name:'PCM – Engine computer'},
+  {id:0x7E1, name:'TCM – Transmission'},
+  {id:0x737, name:'RCM – Airbag module'},
+  {id:0x760, name:'ABS – Brakes'},
+  {id:0x720, name:'IPC – Instrument cluster'},
+  {id:0x726, name:'GEM/BCM – Body module'},
+  {id:0x727, name:'ACM – Radio'},
+  {id:0x7D0, name:'APIM – SYNC'},
+  {id:0x730, name:'PSCM – Power steering'},
+  {id:0x733, name:'HVAC – Climate'},
+  {id:0x736, name:'PAM – Parking aid'},
+  {id:0x740, name:'DDM – Driver door'},
+  {id:0x741, name:'PDM – Passenger door'},
+  {id:0x765, name:'OCS – Occupant sensor'},
+  {id:0x7A7, name:'FCIM – Front controls'},
+  {id:0x724, name:'SCCM – Steering column'},
+  {id:0x731, name:'RCM alt / misc'},
+  {id:0x7E2, name:'Misc 7E2'},
+];
+
+// Small built-in description list. Anything else gets a search link.
+const DESC = {
+  P0403:'EGR control circuit', P0446:'EVAP vent control circuit', P1000:'OBD readiness tests not complete',
+  P1260:'Theft detected – engine disabled (old record)', P0455:'EVAP large leak (gas cap)', P0457:'EVAP leak – fuel cap loose/off',
+  B0001:'Driver frontal airbag stage 1 deployment control', B0002:'Driver frontal airbag stage 2 deployment control',
+  B0010:'Passenger frontal airbag stage 1 deployment control', B0011:'Passenger frontal airbag stage 2 deployment control',
+  B0020:'Left side airbag deployment control', B0028:'Right side airbag deployment control',
+  B0050:'Driver seatbelt buckle switch', B0052:'Passenger seatbelt buckle switch',
+  B0051:'Driver seat track position sensor', B0081:'Occupant classification system',
+  B0090:'Active switch (passenger airbag disable)', B1342:'Module internal fault', B1869:'Airbag warning lamp circuit',
+  B00D5:'Restraints system malfunction', B0095:'Driver pretensioner', B0096:'Passenger pretensioner',
+  U0100:'Lost communication with engine computer', U0121:'Lost communication with ABS', U0151:'Lost communication with airbag module',
+  U0155:'Lost communication with instrument cluster', U3003:'Battery voltage out of range', C0051:'Steering angle sensor',
+};
+
+// ---------- UI helpers ----------
+const $ = id => document.getElementById(id);
+const logEl = $('log');
+function log(s){ logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scrollHeight; }
+function setStat(on, txt){ $('dot').classList.toggle('on', on); $('stat').textContent = txt; }
+function setBusy(b){ ['btnScan','btnVolt','btnCrank'].forEach(i=>$(i).disabled = b || !connected); }
+const sleep = ms => new Promise(r=>setTimeout(r,ms));
+
+// ---------- BLE / ELM327 transport ----------
+const SERVICES = [
+  0xfff0, 0xffe0, 0xfee7, 0x18f0,
+  'e7810a71-73ae-499d-8c15-faa9aef0c3f2',
+  '49535343-fe7d-4ae5-8fa9-9fafd205e455',
+  '0000ffe0-0000-1000-8000-00805f9b34fb',
+];
+let device, writeChar, notifyChar, connected=false, rxBuf='', rxWaiter=null, queue=Promise.resolve();
+
+function onNotify(e){
+  const v = new TextDecoder().decode(e.target.value);
+  rxBuf += v;
+  if (rxBuf.includes('>') && rxWaiter){ const w = rxWaiter; rxWaiter=null; w(); }
+}
+
+async function connect(){
+  if (!navigator.bluetooth){ $('nobt').hidden=false; return; }
+  try{
+    setStat(false,'Choosing device…');
+    device = await navigator.bluetooth.requestDevice({acceptAllDevices:true, optionalServices:SERVICES});
+    device.addEventListener('gattserverdisconnected', ()=>{ connected=false; setStat(false,'Disconnected'); setBusy(false); });
+    setStat(false,'Connecting to '+(device.name||'adapter')+'…');
+    const server = await device.gatt.connect();
+    const svcs = await server.getPrimaryServices();
+    writeChar = notifyChar = null;
+    for (const s of svcs){
+      let chars; try{ chars = await s.getCharacteristics(); }catch(_){ continue; }
+      for (const c of chars){
+        if (!notifyChar && (c.properties.notify || c.properties.indicate)) notifyChar = c;
+        if (!writeChar && (c.properties.write || c.properties.writeWithoutResponse)) writeChar = c;
+      }
+      if (writeChar && notifyChar) { log('Using service '+s.uuid); break; }
+      writeChar = notifyChar = null;
+    }
+    if (!writeChar || !notifyChar) throw new Error('No serial characteristic found on this adapter');
+    await notifyChar.startNotifications();
+    notifyChar.addEventListener('characteristicvaluechanged', onNotify);
+    connected = true;
+    setStat(true,'Connected: '+(device.name||'adapter')+' – setting up…');
+    await initElm();
+    setStat(true,'Connected: '+(device.name||'adapter'));
+    setBusy(false);
+    readVoltOnce();
+  }catch(err){ log('ERROR: '+err.message); setStat(false,'Not connected ('+err.message+')'); }
+}
+
+async function rawSend(cmd, timeout=4000){
+  rxBuf='';
+  const done = new Promise(res=>{ rxWaiter=res; });
+  const data = new TextEncoder().encode(cmd+'\r');
+  // BLE packets are small: write in 20-byte chunks
+  for (let i=0;i<data.length;i+=20){
+    const part = data.slice(i,i+20);
+    if (writeChar.properties.writeWithoutResponse) await writeChar.writeValueWithoutResponse(part);
+    else await writeChar.writeValue(part);
+  }
+  await Promise.race([done, sleep(timeout)]);
+  rxWaiter=null;
+  const out = rxBuf.replace(/>/g,'').replace(/\r\n?/g,'\n').trim();
+  log('> '+cmd+'\n'+out);
+  return out;
+}
+// serialize all commands so voltage polling and scanning never collide
+function send(cmd, timeout){ const p = queue.then(()=>rawSend(cmd, timeout)); queue = p.catch(()=>{}); return p; }
+
+async function initElm(){
+  await send('ATWS', 4000); await sleep(300);
+  for (const c of ['ATE0','ATL0','ATS1','ATH1','ATSP6','ATCAF1','ATAT1','ATST64']) await send(c);
+  const id = await send('ATI'); log('Adapter: '+id);
+}
+
+// ---------- voltage ----------
+let voltTimer=null;
+function parseVolt(s){ const m = s.match(/(\d+(\.\d+)?)\s*V/i); return m ? parseFloat(m[1]) : null; }
+function voltNote(v){
+  if (v==null) return 'No reading';
+  if (v>=13.6) return 'Engine running – alternator charging ✓';
+  if (v>=13.0) return 'Charging, but on the low side – check alternator';
+  if (v>=12.6) return 'Engine off – battery fully charged ✓';
+  if (v>=12.4) return 'Engine off – battery about 75% – OK';
+  if (v>=12.2) return 'Engine off – battery about 50% – weak, charge or test it';
+  return 'Low – battery is weak or discharged';
+}
+async function readVoltOnce(){
+  const v = parseVolt(await send('ATRV', 1500));
+  $('volt').textContent = v==null ? '--.-' : v.toFixed(1);
+  $('voltNote').textContent = voltNote(v);
+  return v;
+}
+function toggleLive(){
+  if (voltTimer){ clearInterval(voltTimer); voltTimer=null; $('btnVolt').textContent='Start live'; return; }
+  $('btnVolt').textContent='Stop live';
+  voltTimer = setInterval(readVoltOnce, 1000);
+}
+async function crankTest(){
+  setBusy(true);
+  let min = 99, max=0;
+  const end = Date.now()+12000;
+  $('voltNote').textContent = 'Start the engine now…';
+  while (Date.now()<end){
+    const v = parseVolt(await send('ATRV', 800));
+    if (v!=null){ min=Math.min(min,v); max=Math.max(max,v); $('volt').textContent=v.toFixed(1); }
+  }
+  let verdict = min<9.6 ? 'WEAK – dropped below 9.6 V while cranking. Replace/test battery.' :
+                min<10.5 ? 'Borderline – battery or cables may be weak.' : 'Good – battery held up while cranking.';
+  $('voltNote').textContent = `Lowest while cranking: ${min.toFixed(1)} V · highest after: ${max.toFixed(1)} V. ${verdict}`;
+  log(`Crank test min ${min} max ${max}`);
+  setBusy(false);
+}
+
+// ---------- ISO-TP reassembly from ELM lines (headers on, spaces on) ----------
+function collectPayloads(text){
+  // returns {respId: [bytes]} for each responding ECU
+  const frames = {};
+  for (const line of text.split('\n')){
+    const p = line.trim().split(/\s+/);
+    if (p.length<2 || !/^[0-9A-F]{3}$/i.test(p[0])) continue;
+    const id = p[0].toUpperCase(); const b = p.slice(1).map(x=>parseInt(x,16));
+    if (b.some(isNaN)) continue;
+    (frames[id] ||= []).push(b);
+  }
+  const out = {};
+  for (const [id,fs] of Object.entries(frames)){
+    let data=[], need=0;
+    for (const f of fs){
+      const t = f[0]>>4;
+      if (t===0){ data = f.slice(1, 1+(f[0]&0xF)); need=data.length; }
+      else if (t===1){ need = ((f[0]&0xF)<<8)|f[1]; data = f.slice(2); }
+      else if (t===2){ data = data.concat(f.slice(1)); }
+    }
+    out[id] = data.slice(0, need||data.length);
+  }
+  return out;
+}
+
+function dtcName(hi, lo){
+  const sys = 'PCBU'[(hi>>6)&3];
+  return sys + ((hi>>4)&3) + (hi&0xF).toString(16).toUpperCase() + lo.toString(16).toUpperCase().padStart(2,'0');
+}
+
+// UDS status byte bits
+function statusText(st){
+  const f=[];
+  if (st&0x01) f.push('active now');
+  if (st&0x08) f.push('confirmed');
+  if (st&0x04) f.push('pending');
+  if (!(st&0x01) && (st&0x08)) f.push('stored (not active now)');
+  if (st&0x80) f.push('warning light on');
+  return f.join(', ') || 'stored';
+}
+
+async function readModule(m){
+  const req = m.id.toString(16).toUpperCase(), resp = (m.id+8).toString(16).toUpperCase();
+  await send('ATSH'+req); await send('ATCRA'+resp);
+  // 1) UDS: report DTCs by status mask
+  let txt = await send('19 02 FF', 3000);
+  let pl = collectPayloads(txt)[resp];
+  if (pl && pl[0]===0x7F && pl[1]===0x19){ txt = await send('19 02 8F', 3000); pl = collectPayloads(txt)[resp]; }
+  if (pl && pl[0]===0x59){
+    const codes=[];
+    for (let i=3;i+3<pl.length;i+=4){
+      const hi=pl[i], lo=pl[i+1], ft=pl[i+2], st=pl[i+3];
+      if (hi===0 && lo===0) continue;
+      codes.push({code:dtcName(hi,lo), sub:ft.toString(16).toUpperCase().padStart(2,'0'), st});
+    }
+    return {proto:'UDS', codes};
+  }
+  // 2) Older Ford KWP-on-CAN: 18 00 FF 00
+  if (!pl || (pl[0]===0x7F)){
+    txt = await send('18 00 FF 00', 3000);
+    const pl2 = collectPayloads(txt)[resp];
+    if (pl2 && pl2[0]===0x58){
+      const codes=[];
+      for (let i=2;i+2<pl2.length;i+=3){
+        const hi=pl2[i], lo=pl2[i+1], st=pl2[i+2];
+        if (hi===0 && lo===0) continue;
+        codes.push({code:dtcName(hi,lo), sub:null, st, kwp:true});
+      }
+      return {proto:'KWP', codes};
+    }
+    if (pl2 || pl) return {proto:'?', codes:[], note:'Answered but refused the request ('+((pl2||pl).map(x=>x.toString(16)).join(' '))+')'};
+  }
+  return null; // no answer
+}
+
+async function readObdMode3(){
+  // standard engine codes via broadcast (backup for PCM)
+  await send('ATSH7DF'); await send('ATAR');
+  const txt = await send('03', 3000);
+  const pl = collectPayloads(txt)['7E8'];
+  if (!pl || pl[0]!==0x43) return null;
+  const codes=[]; const start = pl.length%2===0 ? 2 : 1; // some ECUs include count byte
+  for (let i=start;i+1<pl.length;i+=2){ if (pl[i]||pl[i+1]) codes.push({code:dtcName(pl[i],pl[i+1]), st:0x08}); }
+  return {proto:'OBD', codes};
+}
+
+async function clearModule(m, proto){
+  const req = m.id.toString(16).toUpperCase(), resp = (m.id+8).toString(16).toUpperCase();
+  await send('ATSH'+req); await send('ATCRA'+resp);
+  const txt = await send(proto==='KWP' ? '14 FF 00' : '14 FF FF FF', 4000);
+  const pl = collectPayloads(txt)[resp];
+  return pl && (pl[0]===0x54);
+}
+
+// ---------- scan ----------
+async function scan(){
+  if (voltTimer) toggleLive();
+  setBusy(true);
+  const box = $('results'); box.innerHTML='';
+  const answered=[];
+  for (const m of MODULES){
+    const row = document.createElement('div'); row.className='mod';
+    row.innerHTML = `<div class="modh"><span>${m.name}</span><span class="tag">checking…</span></div>`;
+    box.appendChild(row);
+    let r = null;
+    try{ r = await readModule(m); }catch(e){ log('ERR '+e.message); }
+    if (!r && m.id===0x7E0){ try{ r = await readObdMode3(); }catch(e){} }
+    const tag = row.querySelector('.tag');
+    if (!r){ tag.textContent='no answer'; if (m.id!==0x737) row.style.opacity=.5; continue; }
+    answered.push(m.name);
+    if (r.note){ tag.textContent='answered'; tag.className='tag warn'; row.insertAdjacentHTML('beforeend', `<div class="hint">${r.note}</div>`); continue; }
+    if (!r.codes.length){ tag.textContent='no codes ✓'; tag.className='tag ok'; continue; }
+    tag.textContent = r.codes.length+' code'+(r.codes.length>1?'s':''); tag.className='tag bad';
+    for (const c of r.codes){
+      const d = DESC[c.code] || '';
+      const q = encodeURIComponent(`Ford Transit Connect ${c.code}${c.sub&&c.sub!=='00'?'-'+c.sub:''}`);
+      row.insertAdjacentHTML('beforeend',
+        `<div class="dtc"><b>${c.code}${c.sub&&c.sub!=='00'?'-'+c.sub:''}</b> ${d?'– '+d:''}<br>
+         <span class="hint">${statusText(c.st)}</span> · <a href="https://www.google.com/search?q=${q}" target="_blank" rel="noopener">look up</a></div>`);
+    }
+    const cb = document.createElement('button'); cb.className='sec clr'; cb.textContent='Clear codes in this module';
+    cb.onclick = async ()=>{
+      if (!confirm(`Clear codes in ${m.name}?\n\nIf the problem is still there, the code (and any warning light) will come back.`)) return;
+      cb.disabled=true; setBusy(true);
+      const ok = await clearModule(m, r.proto);
+      cb.textContent = ok ? 'Cleared ✓ – rescan to check' : 'Module refused – see log';
+      setBusy(false);
+    };
+    row.appendChild(cb);
+  }
+  if (!answered.some(n=>n.startsWith('RCM'))){
+    box.insertAdjacentHTML('beforeend', `<div class="warnbox" style="margin-top:10px">The airbag module (RCM) didn't answer. It may be on the second (MS-CAN) network this adapter can't reach. Tap <b>Copy log</b> and send it to Claude.</div>`);
+  }
+  log('Modules that answered: '+answered.join(', '));
+  setBusy(false);
+}
+
+// ---------- wire up ----------
+if (!navigator.bluetooth) $('nobt').hidden=false;
+$('btnConn').onclick = connect;
+$('btnScan').onclick = scan;
+$('btnVolt').onclick = toggleLive;
+$('btnCrank').onclick = crankTest;
+$('btnCopy').onclick = async ()=>{ try{ await navigator.clipboard.writeText(logEl.textContent); $('btnCopy').textContent='Copied ✓'; }catch(_){ $('btnCopy').textContent='Select the log and copy'; } setTimeout(()=>$('btnCopy').textContent='Copy log',2000); };
+$('btnClearLog').onclick = ()=>{ logEl.textContent=''; };
+</script>
+</body>
+</html>
