@@ -67,6 +67,9 @@
   <button id="btnScan" disabled>Scan for codes</button>
   <div class="hint" style="margin-top:8px">Takes about 30–60 s. Key ON. Each module is asked for its stored codes.</div>
   <div id="results" style="margin-top:10px"></div>
+  <button id="btnSweep" class="sec" disabled>Find hidden modules (about 2 min)</button>
+  <div class="hint" style="margin-top:8px">Pings every address on the main network to find modules not in the list above, like the airbag module.</div>
+  <div id="sweep" class="hint" style="margin-top:8px"></div>
 </div>
 
 <div class="card">
@@ -112,7 +115,9 @@ const DESC = {
   B0090:'Active switch (passenger airbag disable)', B1342:'Module internal fault', B1869:'Airbag warning lamp circuit',
   B00D5:'Restraints system malfunction', B0095:'Driver pretensioner', B0096:'Passenger pretensioner',
   U0100:'Lost communication with engine computer', U0121:'Lost communication with ABS', U0151:'Lost communication with airbag module',
-  U0155:'Lost communication with instrument cluster', U3003:'Battery voltage out of range', C0051:'Steering angle sensor',
+  U0155:'Lost communication with instrument cluster', U3003:'Battery voltage out of range', C0051:'Steering angle sensor', C1109:'ABS – check log/look up',
+  B1600:'PATS: key transponder signal not received', B1601:'PATS: wrong key code received', B1602:'PATS: key code received in invalid format',
+  B1342:'Module internal fault',
 };
 
 // ---------- UI helpers ----------
@@ -120,7 +125,7 @@ const $ = id => document.getElementById(id);
 const logEl = $('log');
 function log(s){ logEl.textContent += s + '\n'; logEl.scrollTop = logEl.scrollHeight; }
 function setStat(on, txt){ $('dot').classList.toggle('on', on); $('stat').textContent = txt; }
-function setBusy(b){ ['btnScan','btnVolt','btnCrank'].forEach(i=>$(i).disabled = b || !connected); }
+function setBusy(b){ ['btnScan','btnVolt','btnCrank','btnSweep'].forEach(i=>$(i).disabled = b || !connected); }
 const sleep = ms => new Promise(r=>setTimeout(r,ms));
 
 // ---------- BLE / ELM327 transport ----------
@@ -264,7 +269,9 @@ function dtcName(hi, lo){
 }
 
 // UDS status byte bits
-function statusText(st){
+function statusText(st, kwp){
+  if (kwp) return 'stored (Ford status 0x'+st.toString(16).toUpperCase().padStart(2,'0')+')';
+  if (!(st & 0x0D)) return 'history only – failed before, not current';
   const f=[];
   if (st&0x01) f.push('active now');
   if (st&0x08) f.push('confirmed');
@@ -286,7 +293,9 @@ async function readModule(m){
     for (let i=3;i+3<pl.length;i+=4){
       const hi=pl[i], lo=pl[i+1], ft=pl[i+2], st=pl[i+3];
       if (hi===0 && lo===0) continue;
-      codes.push({code:dtcName(hi,lo), sub:ft.toString(16).toUpperCase().padStart(2,'0'), st});
+      // keep only codes that actually failed: active(01) pending(04) confirmed(08) or failed-since-clear(20)
+      if (!(st & 0x2D)) continue;
+      codes.push({code:dtcName(hi,lo), sub:ft.toString(16).toUpperCase().padStart(2,'0'), st, hist: !(st & 0x0D)});
     }
     return {proto:'UDS', codes};
   }
@@ -345,13 +354,15 @@ async function scan(){
     answered.push(m.name);
     if (r.note){ tag.textContent='answered'; tag.className='tag warn'; row.insertAdjacentHTML('beforeend', `<div class="hint">${r.note}</div>`); continue; }
     if (!r.codes.length){ tag.textContent='no codes ✓'; tag.className='tag ok'; continue; }
-    tag.textContent = r.codes.length+' code'+(r.codes.length>1?'s':''); tag.className='tag bad';
+    const live = r.codes.filter(c=>!c.hist).length, hist = r.codes.length-live;
+    tag.textContent = live ? live+' code'+(live>1?'s':'')+(hist?' + '+hist+' old':'') : hist+' old code'+(hist>1?'s':'');
+    tag.className = live ? 'tag bad' : 'tag warn';
     for (const c of r.codes){
       const d = DESC[c.code] || '';
       const q = encodeURIComponent(`Ford Transit Connect ${c.code}${c.sub&&c.sub!=='00'?'-'+c.sub:''}`);
       row.insertAdjacentHTML('beforeend',
-        `<div class="dtc"><b>${c.code}${c.sub&&c.sub!=='00'?'-'+c.sub:''}</b> ${d?'– '+d:''}<br>
-         <span class="hint">${statusText(c.st)}</span> · <a href="https://www.google.com/search?q=${q}" target="_blank" rel="noopener">look up</a></div>`);
+        `<div class="dtc" style="${c.hist?'opacity:.6':''}"><b>${c.code}${c.sub&&c.sub!=='00'?'-'+c.sub:''}</b> ${d?'– '+d:''}<br>
+         <span class="hint">${statusText(c.st, c.kwp)}</span> · <a href="https://www.google.com/search?q=${q}" target="_blank" rel="noopener">look up</a></div>`);
     }
     const cb = document.createElement('button'); cb.className='sec clr'; cb.textContent='Clear codes in this module';
     cb.onclick = async ()=>{
@@ -370,10 +381,32 @@ async function scan(){
   setBusy(false);
 }
 
+// ---------- deep sweep ----------
+async function sweep(){
+  if (voltTimer) toggleLive();
+  setBusy(true);
+  const out=$('sweep'); const found=[];
+  await send('ATST19'); // ~100 ms timeout per address
+  for (let id=0x700; id<=0x7EF; id++){
+    if (id%16===0) out.textContent = `Checking ${id.toString(16).toUpperCase()}… found so far: ${found.join(', ')||'none'}`;
+    const req=id.toString(16).toUpperCase(), resp=(id+8).toString(16).toUpperCase();
+    await send('ATSH'+req, 800); await send('ATCRA'+resp, 800);
+    const txt = await send('3E 00', 800);
+    if (collectPayloads(txt)[resp]) found.push(req);
+  }
+  await send('ATST64'); await send('ATAR');
+  const known = new Map(MODULES.map(m=>[m.id.toString(16).toUpperCase(), m.name]));
+  out.innerHTML = found.length ? 'Modules that answered: ' + found.map(f=>`<b>${f}</b>${known.has(f)?' ('+known.get(f)+')':' (unknown – new!)'}`).join(', ')
+    : 'No modules answered.';
+  log('Sweep found: '+found.join(', '));
+  setBusy(false);
+}
+
 // ---------- wire up ----------
 if (!navigator.bluetooth) $('nobt').hidden=false;
 $('btnConn').onclick = connect;
 $('btnScan').onclick = scan;
+$('btnSweep').onclick = sweep;
 $('btnVolt').onclick = toggleLive;
 $('btnCrank').onclick = crankTest;
 $('btnCopy').onclick = async ()=>{ try{ await navigator.clipboard.writeText(logEl.textContent); $('btnCopy').textContent='Copied ✓'; }catch(_){ $('btnCopy').textContent='Select the log and copy'; } setTimeout(()=>$('btnCopy').textContent='Copy log',2000); };
